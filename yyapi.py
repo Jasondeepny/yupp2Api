@@ -37,6 +37,7 @@ YUPP_ACCOUNTS: List[YuppAccount] = []
 YUPP_MODELS: List[Dict[str, Any]] = []
 account_rotation_lock = threading.Lock()
 DEBUG_MODE = False
+CACHED_YUPP_ACTION_ID: Optional[str] = None
 
 
 class ChatMessage(BaseModel):
@@ -109,6 +110,15 @@ async def lifespan(app: FastAPI):
     load_client_api_keys()
     load_yupp_accounts()
     load_yupp_models()
+    # 尝试在启动阶段自动发现 Yupp Server Action ID，避免首个用户请求时的额外延迟
+    try:
+        discovered = auto_discover_yupp_action_id()
+        if discovered:
+            print(f"Pre-warmed Yupp action id: {discovered}")
+        else:
+            print("No Yupp action id discovered at startup (will attempt on demand)")
+    except Exception as e:
+        print(f"Auto-discover action id failed at startup: {e}")
     print("Server initialization completed.")
 
     yield
@@ -268,6 +278,144 @@ def get_best_yupp_account() -> Optional[YuppAccount]:
         return account
 
 
+def _extract_script_srcs(html: str) -> List[str]:
+    try:
+        return re.findall(r"<script[^>]+src=\"([^\"]+)\"", html) or []
+    except Exception:
+        return []
+
+
+def _fetch_text(url: str, session: requests.Session) -> Optional[str]:
+    try:
+        resp = session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if resp.status_code == 200:
+            return resp.text
+    except Exception:
+        pass
+    return None
+
+
+def _extract_hex_candidates(text: str) -> List[str]:
+    # 提取 40-48 位的十六进制串，按出现顺序去重
+    candidates = []
+    seen = set()
+    for m in re.finditer(r"\b[0-9a-fA-F]{40,48}\b", text or ""):
+        token = m.group(0)
+        if token not in seen:
+            seen.add(token)
+            candidates.append(token)
+    return candidates
+
+
+def auto_discover_yupp_action_id() -> Optional[str]:
+    """自动发现 Yupp Next Server Action id。
+
+    策略：
+    1. 下载首页，抓取若干 chunk 脚本；
+    2. 在脚本中提取 40-48 位十六进制候选；
+    3. 依次探测候选，向 /chat/<uuid>?stream=true 发起最小请求，返回 200 视为命中；
+    4. 命中后缓存并返回。
+    """
+    global CACHED_YUPP_ACTION_ID
+
+    if CACHED_YUPP_ACTION_ID:
+        return CACHED_YUPP_ACTION_ID
+
+    env_action = os.getenv("YUPP_NEXT_ACTION_ID") or os.getenv("YUPP_ACTION_ID")
+    if env_action:
+        CACHED_YUPP_ACTION_ID = env_action
+        return env_action
+
+    # 账号校验
+    account = get_best_yupp_account()
+    if not account:
+        return None
+
+    session = create_requests_session()
+
+    # Step1: 拉取首页与脚本
+    base = "https://yupp.ai"
+    html = _fetch_text(base + "/", session) or ""
+    scripts = _extract_script_srcs(html)[:30]
+    texts: List[str] = []
+    for s in scripts:
+        url = s if s.startswith("http") else (base + s)
+        txt = _fetch_text(url, session)
+        if txt:
+            texts.append(txt)
+
+    # Step2: 生成候选集合（加上旧默认值提高命中概率）
+    default_old = "7fbcb7bc0fcb4b0833ac4d1a1981315749f0dc7c09"
+    candidates: List[str] = []
+    if default_old:
+        candidates.append(default_old)
+    seen = set(candidates)
+    for txt in texts:
+        for token in _extract_hex_candidates(txt):
+            if token not in seen:
+                seen.add(token)
+                candidates.append(token)
+
+    # Step3: 探测
+    test_question = "ping"
+    model_name = None
+    # 尝试选择一个可用模型名称（优先 GPT-5 Chat 内部名）
+    for m in YUPP_MODELS:
+        if (m.get("name") or "") == "gpt-5-chat-latest":
+            model_name = m.get("name")
+            break
+    if not model_name:
+        # 回退到列表首个模型
+        model_name = (YUPP_MODELS[0].get("name") if YUPP_MODELS else None)
+    if not model_name:
+        # 无模型信息时使用一个常见名称，可能失败但不致命
+        model_name = "gpt-5-chat-latest"
+
+    for token in candidates[:40]:
+        try:
+            url_uuid = str(uuid.uuid4())
+            url = f"{base}/chat/{url_uuid}?stream=true"
+            payload = [
+                url_uuid,
+                str(uuid.uuid4()),
+                test_question,
+                "$undefined",
+                "$undefined",
+                [],
+                "$undefined",
+                [{"modelName": model_name, "promptModifierId": "$undefined"}],
+                "text",
+                False,
+                "$undefined",
+            ]
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0",
+                "Accept": "text/x-component",
+                "Accept-Encoding": "gzip, deflate",
+                "Content-Type": "application/json",
+                "RSC-Action": token,
+                "Next-Action": token,
+                "next-action": token,
+                "Origin": base,
+                "Referer": base + "/",
+                "sec-fetch-site": "same-origin",
+                "Cookie": f"__Secure-yupp.session-token={account['token']}",
+            }
+            resp = session.post(url, data=json.dumps(payload), headers=headers, stream=True, timeout=20)
+            if resp.status_code == 200:
+                # 简单校验返回体是否类似 RSC 流
+                first_bytes = next(resp.iter_lines(), b"")
+                # 无论是否有内容，只要 200 即认为成功
+                CACHED_YUPP_ACTION_ID = token
+                os.environ["YUPP_NEXT_ACTION_ID"] = token
+                print(f"Auto-discovered Yupp action id: {token}")
+                return token
+        except Exception:
+            continue
+
+    return None
+
+
 def format_messages_for_yupp(messages: List[ChatMessage]) -> str:
     """将多轮对话格式化为Yupp单轮对话格式"""
     formatted = []
@@ -329,6 +477,8 @@ def get_models_list_response() -> ModelList:
     """Helper to construct ModelList response from cached models."""
     model_infos = [
         ModelInfo(
+            # 为了兼容已有客户端，保持返回 id 为 label（包含标签）。
+            # 注意：在 chat 接口中我们会做更宽松的匹配，允许仅传第一行模型名。
             id=model.get("label", "unknown"),
             created=int(time.time()),
             owned_by=model.get("publisher", "unknown"),
@@ -336,6 +486,46 @@ def get_models_list_response() -> ModelList:
         for model in YUPP_MODELS
     ]
     return ModelList(data=model_infos)
+
+
+def _match_model(identifier: str) -> Optional[Dict[str, Any]]:
+    """根据多种形式匹配模型：
+    - 完整 label（包含换行与标签）
+    - 仅首行名称（不含标签）
+    - shortLabel
+    - name（Yupp 内部名）
+    """
+    if not identifier:
+        return None
+
+    ident = str(identifier).strip()
+
+    # 先尝试完整匹配 label
+    for m in YUPP_MODELS:
+        if m.get("label") == ident:
+            return m
+
+    # 仅首行（去除标签）匹配
+    def first_line(s: Optional[str]) -> str:
+        s = s or ""
+        return s.split("\n", 1)[0].strip()
+
+    ident_main = first_line(ident)
+    for m in YUPP_MODELS:
+        if first_line(m.get("label")) == ident_main:
+            return m
+
+    # shortLabel 匹配
+    for m in YUPP_MODELS:
+        if (m.get("shortLabel") or "").strip() == ident_main:
+            return m
+
+    # name（内部 ID）匹配
+    for m in YUPP_MODELS:
+        if (m.get("name") or "").strip() == ident or (m.get("name") or "").strip() == ident_main:
+            return m
+
+    return None
 
 
 @app.get("/v1/models", response_model=ModelList)
@@ -670,10 +860,14 @@ async def chat_completions(
 ):
     """使用Yupp.ai创建聊天完成"""
     # 查找模型
-    model_info = next((m for m in YUPP_MODELS if m.get("label") == request.model), None)
+    model_info = _match_model(request.model)
     if not model_info:
         raise HTTPException(
-            status_code=404, detail=f"Model '{request.model}' not found."
+            status_code=404,
+            detail=(
+                "Model not found. Use an id from GET /v1/models, or "
+                "pass only the first line of the name without tags (e.g. 'GPT-5 Chat')."
+            ),
         )
 
     model_name = model_info.get("name")
@@ -722,12 +916,28 @@ async def chat_completions(
                 "$undefined",
             ]
 
+            # 兼容 Next.js 16 的 Server Actions：支持自动发现 action id，并可被环境变量覆盖
+            # 优先顺序：YUPP_NEXT_ACTION_ID/YUPP_ACTION_ID > 自动发现 > 旧默认值
+            action_id = (
+                os.getenv("YUPP_NEXT_ACTION_ID")
+                or os.getenv("YUPP_ACTION_ID")
+                or auto_discover_yupp_action_id()
+                or "7fbcb7bc0fcb4b0833ac4d1a1981315749f0dc7c09"
+            )
+
+            # 为了避免 brotli 依赖问题，主动不声明 br/zstd 压缩
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0",
                 "Accept": "text/x-component",
-                "Accept-Encoding": "gzip, deflate, br, zstd",
+                "Accept-Encoding": "gzip, deflate",
                 "Content-Type": "application/json",
-                "next-action": "7fbcb7bc0fcb4b0833ac4d1a1981315749f0dc7c09",
+                # Next 15/16 兼容：同时发送 RSC-Action 与 Next-Action
+                "RSC-Action": action_id,
+                "Next-Action": action_id,
+                "next-action": action_id,
+                # 一些站点会校验来源
+                "Origin": "https://yupp.ai",
+                "Referer": "https://yupp.ai/",
                 "sec-fetch-site": "same-origin",
                 "Cookie": f"__Secure-yupp.session-token={account['token']}",
             }
@@ -784,7 +994,16 @@ async def chat_completions(
                         f"Account ...{account['token'][-4:]} error count: {account['error_count']}"
                     )
                 else:
-                    # 客户端错误，不尝试使用其他账户
+                    # 对于 Next Server Actions 的 404，提示 action id 可能过期
+                    if status_code == 404 and "Server action not found" in (error_detail or ""):
+                        hint = (
+                            "Upstream returned 'Server action not found'. "
+                            "This usually means the Yupp server action id changed. "
+                            "Set env YUPP_NEXT_ACTION_ID to the latest value captured from "
+                            "the browser Network panel (header RSC-Action/Next-Action)."
+                        )
+                        raise HTTPException(status_code=502, detail=hint)
+                    # 其他客户端错误，不尝试使用其他账户
                     raise HTTPException(status_code=status_code, detail=error_detail)
 
         except Exception as e:

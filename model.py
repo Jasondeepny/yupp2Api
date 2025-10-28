@@ -19,7 +19,8 @@ class YuppConfig:
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate, br",
+            # 明确不请求 br，避免环境未安装 brotli 时无法解压
+            "Accept-Encoding": "gzip, deflate",
             "Referer": f"{self.base_url}/",
             "Origin": self.base_url,
             "Sec-Fetch-Dest": "empty",
@@ -76,8 +77,29 @@ def fetch_model_data() -> Optional[List[Dict[str, Any]]]:
             print(f"请求失败，状态码: {response.status_code}")
             return None
 
-        # 解析 JSON 响应
-        response_data = response.json()
+        # 解析 JSON 响应（处理可能的 Brotli 压缩）
+        try:
+            response_data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            enc = (response.headers.get("Content-Encoding") or "").lower()
+            if "br" in enc:
+                try:
+                    import brotli  # 可选依赖
+                    raw = brotli.decompress(response.content)
+                    response_data = json.loads(raw.decode(response.encoding or "utf-8"))
+                    print("Brotli 手动解压并解析成功")
+                except ModuleNotFoundError:
+                    print("未安装 brotli，重试使用不压缩的响应")
+                    retry_headers = dict(headers)
+                    retry_headers["Accept-Encoding"] = "identity"
+                    retry = session.get(config.api_url, headers=retry_headers, timeout=30)
+                    if retry.status_code != 200:
+                        print(f"重试失败，状态码: {retry.status_code}")
+                        return None
+                    response_data = retry.json()
+            else:
+                # 非 Brotli 的解析异常，直接抛出由外层捕获
+                raise
         print("成功获取并解析JSON数据")
 
         # 提取模型列表数据
